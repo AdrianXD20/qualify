@@ -1,49 +1,117 @@
-const { supabase, supabaseAdmin } = require('../config/supabase');
+const { supabaseAdmin } = require('../config/supabase');
 const { esquemaSubirDocumentos, esquemaRevisar } = require('../models/Verificacion');
+
+const BUCKET_DOCUMENTOS = 'documentos-cuidadores';
+const EXTENSIONES_POR_MIME = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+};
+
+async function asegurarBucketDocumentos() {
+  const { data: buckets, error } = await supabaseAdmin.storage.listBuckets();
+  if (error) return;
+  const existe = (buckets || []).some((b) => b.name === BUCKET_DOCUMENTOS);
+  if (!existe) {
+    await supabaseAdmin.storage.createBucket(BUCKET_DOCUMENTOS, { public: false });
+  }
+}
+
+async function subirArchivoStorage(ruta, archivo) {
+  const contentType = archivo.mimetype || 'image/jpeg';
+  const { error } = await supabaseAdmin.storage
+    .from(BUCKET_DOCUMENTOS)
+    .upload(ruta, archivo.buffer, {
+      contentType,
+      upsert: true,
+    });
+
+  if (error) {
+    throw new Error(`Error al subir archivo (${ruta}): ${error.message}`);
+  }
+
+  const { data: signed, error: urlError } = await supabaseAdmin.storage
+    .from(BUCKET_DOCUMENTOS)
+    .createSignedUrl(ruta, 604800); // 7 días
+
+  if (urlError || !signed?.signedUrl) {
+    throw new Error(`No se pudo generar URL firmada para ${ruta}`);
+  }
+
+  return signed.signedUrl;
+}
 
 async function subirDocumentos(req, res) {
   try {
     const { error: valError } = esquemaSubirDocumentos.validate(req.body);
     if (valError) return res.status(400).json({ error: valError.details[0].message });
 
-    const { cuidador_id } = req.body;
+    const cuidador_id = Number(req.body.cuidador_id);
 
-    if (!req.files || !req.files.archivo_ine || !req.files.archivo_selfie) {
+    const ineFile = req.files?.archivo_ine?.[0];
+    const selfieFile = req.files?.archivo_selfie?.[0];
+
+    if (!ineFile || !selfieFile) {
       return res.status(400).json({ error: 'Debes enviar archivo_ine y archivo_selfie' });
     }
 
-    const { archivo_ine, archivo_selfie } = req.files;
-
-    const rutaINE = `cuidadores/${cuidador_id}/ine_${Date.now()}.jpg`;
-    const rutaSelfie = `cuidadores/${cuidador_id}/selfie_${Date.now()}.jpg`;
-
-    if (!supabaseAdmin) {
-      return res.status(500).json({ error: 'SUPABASE_SERVICE_ROLE_KEY no configurada' });
+    if (!ineFile.buffer || !selfieFile.buffer) {
+      return res.status(400).json({ error: 'Los archivos enviados están vacíos o corruptos' });
     }
 
-    await supabaseAdmin.storage.from('documentos-cuidadores').upload(rutaINE, archivo_ine.buffer);
-    await supabaseAdmin.storage.from('documentos-cuidadores').upload(rutaSelfie, archivo_selfie.buffer);
+    if (!supabaseAdmin) {
+      return res.status(500).json({ error: 'SUPABASE_SERVICE_ROLE_KEY no configurada en el servidor' });
+    }
 
-    const { data: urlINE } = await supabaseAdmin.storage
-      .from('documentos-cuidadores')
-      .createSignedUrl(rutaINE, 604800);
+    await asegurarBucketDocumentos();
 
-    const { data: urlSelfie } = await supabaseAdmin.storage
-      .from('documentos-cuidadores')
-      .createSignedUrl(rutaSelfie, 604800);
+    const timestamp = Date.now();
+    const extINE = EXTENSIONES_POR_MIME[ineFile.mimetype] || 'jpg';
+    const extSelfie = EXTENSIONES_POR_MIME[selfieFile.mimetype] || 'jpg';
+    const rutaINE = `cuidadores/${cuidador_id}/ine_${timestamp}.${extINE}`;
+    const rutaSelfie = `cuidadores/${cuidador_id}/selfie_${timestamp}.${extSelfie}`;
 
-    const { error } = await supabaseAdmin
+    const [documento_ine_url, selfie_url] = await Promise.all([
+      subirArchivoStorage(rutaINE, ineFile),
+      subirArchivoStorage(rutaSelfie, selfieFile),
+    ]);
+
+    const { data: existente } = await supabaseAdmin
       .from('verificaciones_cuidador')
-      .upsert({
-        cuidador_id,
-        estado: 'pendiente',
-        documento_ine_url: urlINE.signedUrl,
-        selfie_url: urlSelfie.signedUrl,
-      });
+      .select('id')
+      .eq('cuidador_id', cuidador_id)
+      .maybeSingle();
+
+    const payload = {
+      cuidador_id,
+      estado: 'pendiente',
+      documento_ine_url,
+      selfie_url,
+      motivo_rechazo: null,
+    };
+
+    const { data: verificacion, error } = existente
+      ? await supabaseAdmin
+          .from('verificaciones_cuidador')
+          .update(payload)
+          .eq('id', existente.id)
+          .select()
+          .single()
+      : await supabaseAdmin
+          .from('verificaciones_cuidador')
+          .insert([payload])
+          .select()
+          .single();
 
     if (error) throw error;
 
-    res.json({ mensaje: 'Documentos subidos. En revisión manual.' });
+    res.json({
+      mensaje: 'Documentos subidos. En revisión manual.',
+      verificacion_id: verificacion?.id,
+      documento_ine_url,
+      selfie_url,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -94,9 +162,13 @@ async function revisar(req, res) {
 
 async function listarPendientes(req, res) {
   try {
+    if (!supabaseAdmin) {
+      return res.status(500).json({ error: 'SUPABASE_SERVICE_ROLE_KEY no configurada en el servidor' });
+    }
+
     const { data, error } = await supabaseAdmin
       .from('verificaciones_cuidador')
-      .select('*, cuidadores(*), usuarios(*)')
+      .select('*, cuidadores(*, usuarios(id, nombre, correo, telefono))')
       .eq('estado', 'pendiente');
 
     if (error) return res.status(500).json({ error: error.message });

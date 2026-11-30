@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { login, me } = require('../controllers/authController');
+const { login, me, recuperarPassword, restablecerPassword } = require('../controllers/authController');
 const { autenticar } = require('../middleware/auth');
 
 /**
@@ -89,5 +89,64 @@ router.post('/login', login);
  *         description: No autorizado
  */
 router.get('/me', autenticar, me);
+
+/**
+ * @swagger
+ * /api/auth/recuperar-password:
+ *   post:
+ *     summary: Solicitar recuperación de contraseña
+ *     tags: [Autenticación]
+ *     security: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [correo]
+ *             properties:
+ *               correo:
+ *                 type: string
+ *                 format: email
+ *                 example: maria@email.com
+ *     responses:
+ *       200:
+ *         description: Mensaje neutral indicando que se enviaron instrucciones si el correo existe
+ *       400:
+ *         description: Correo inválido
+ */
+router.post('/recuperar-password', recuperarPassword);
+
+/**
+ * @swagger
+ * /api/auth/restablecer-password:
+ *   post:
+ *     summary: Restablecer contraseña con token de recuperación
+ *     tags: [Autenticación]
+ *     security: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [token, nueva_password]
+ *             properties:
+ *               token:
+ *                 type: string
+ *                 example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+ *               nueva_password:
+ *                 type: string
+ *                 format: password
+ *                 minLength: 8
+ *                 maxLength: 72
+ *                 example: NuevaPass123
+ *     responses:
+ *       200:
+ *         description: Contraseña actualizada correctamente
+ *       400:
+ *         description: Token inválido/expirado o contraseña inválida
+ */
+router.post('/restablecer-password', restablecerPassword);
 
 module.exports = router;

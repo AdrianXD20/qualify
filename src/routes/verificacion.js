@@ -8,7 +8,18 @@ const {
 } = require('../controllers/verificacionController');
 const { autenticar, soloAdmin } = require('../middleware/auth');
 
-const upload = multer({ storage: multer.memoryStorage() });
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const permitidos = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (permitidos.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Solo se permiten imágenes JPG, PNG o WEBP'));
+    }
+  },
+});
 
 /**
  * @swagger
