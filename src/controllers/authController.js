@@ -140,9 +140,9 @@ async function recuperarPassword(req, res) {
 
     const enviado = await enviarCorreoRecuperacion(usuario, resetToken);
 
-    const respuesta = { mensaje };
-    if (!enviado && process.env.NODE_ENV !== 'production') {
-      respuesta.reset_token_dev = resetToken;
+    const respuesta = { mensaje, enviado_por_correo: Boolean(enviado) };
+    if (!enviado) {
+      respuesta.token_demo = resetToken;
     }
 
     res.json(respuesta);

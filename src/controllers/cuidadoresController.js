@@ -1,15 +1,63 @@
-const { db } = require('../config/supabase');
+const { db, supabaseAdmin } = require('../config/supabase');
 const { esquemaCuidador } = require('../models/Cuidador');
 const { esAdmin, igual, soloCampos } = require('../utils/acceso');
 const { redondearCoordenadas, refrescarDireccionLibre } = require('../utils/geolocalizacion');
 
 // Una ubicación deja de mostrarse si el cuidador no la actualiza en 2 minutos.
 const MAX_ANTIGUEDAD_MS = 2 * 60 * 1000;
+const BUCKET_FOTOS = 'fotos-perfil';
+const EXTENSIONES_FOTO = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+};
+
+async function asegurarBucketFotos() {
+  if (!supabaseAdmin) return false;
+  const { data: buckets, error } = await supabaseAdmin.storage.listBuckets();
+  if (error) return false;
+  const existe = (buckets || []).some((b) => b.name === BUCKET_FOTOS);
+  if (!existe) {
+    const { error: createError } = await supabaseAdmin.storage.createBucket(BUCKET_FOTOS, { public: true });
+    if (createError) return false;
+  }
+  return true;
+}
+
+async function obtenerMapaFotosCuidadores() {
+  const mapa = new Map();
+  if (!supabaseAdmin) return mapa;
+  try {
+    const { data: archivos, error } = await supabaseAdmin.storage
+      .from(BUCKET_FOTOS)
+      .list('cuidadores', { limit: 1000 });
+    if (error || !archivos) return mapa;
+    for (const archivo of archivos) {
+      const match = /^perfil_(\d+)\.(jpg|jpeg|png|webp)$/i.exec(archivo.name);
+      if (!match) continue;
+      const cuidadorId = match[1];
+      const { data: pub } = supabaseAdmin.storage
+        .from(BUCKET_FOTOS)
+        .getPublicUrl(`cuidadores/${archivo.name}`);
+      if (pub?.publicUrl) {
+        const version = archivo.updated_at ? new Date(archivo.updated_at).getTime() : Date.now();
+        mapa.set(cuidadorId, `${pub.publicUrl}?v=${version}`);
+      }
+    }
+  } catch {
+    // Si aún no existe el bucket, devolvemos mapa vacío sin romper el listado
+  }
+  return mapa;
+}
 
 async function listar(req, res) {
-  const { data, error } = await db.from('cuidadores').select('*');
+  const [{ data, error }, fotosMap] = await Promise.all([
+    db.from('cuidadores').select('*'),
+    obtenerMapaFotosCuidadores(),
+  ]);
   if (error) return res.status(500).json({ error: error.message });
-  res.json(data);
+  res.json((data || []).map((c) => ({ ...c, foto_url: fotosMap.get(String(c.id)) || null })));
 }
 
 async function obtenerCuidadoresDisponibles() {
@@ -66,10 +114,13 @@ async function obtenerCuidadoresDisponibles() {
 
   if (libres.length === 0) return [];
 
-  const { data: usuarios, error: usuariosError } = await db
-    .from('usuarios')
-    .select('id, nombre')
-    .in('id', libres.map((cuidador) => cuidador.usuario_id));
+  const [{ data: usuarios, error: usuariosError }, fotosMap] = await Promise.all([
+    db
+      .from('usuarios')
+      .select('id, nombre')
+      .in('id', libres.map((cuidador) => cuidador.usuario_id)),
+    obtenerMapaFotosCuidadores(),
+  ]);
 
   if (usuariosError) throw usuariosError;
 
@@ -85,6 +136,7 @@ async function obtenerCuidadoresDisponibles() {
     return {
       cuidador_id: cuidador.id,
       nombre: nombres.get(String(cuidador.usuario_id)) || 'Cuidador',
+      foto_url: fotosMap.get(String(cuidador.id)) || null,
       titulo: cuidador.titulo,
       descripcion: cuidador.descripcion,
       especialidades: cuidador.especialidades,
@@ -109,13 +161,12 @@ async function listarDisponibles(req, res) {
 }
 
 async function obtener(req, res) {
-  const { data, error } = await db
-    .from('cuidadores')
-    .select('*')
-    .eq('id', req.params.id)
-    .single();
+  const [{ data, error }, fotosMap] = await Promise.all([
+    db.from('cuidadores').select('*').eq('id', req.params.id).single(),
+    obtenerMapaFotosCuidadores(),
+  ]);
   if (error) return res.status(404).json({ error: 'Cuidador no encontrado' });
-  res.json(data);
+  res.json({ ...data, foto_url: fotosMap.get(String(data.id)) || null });
 }
 
 async function crear(req, res) {
@@ -327,6 +378,69 @@ async function reportarUbicacion(req, res) {
   });
 }
 
+// POST /api/cuidadores/:id/foto
+async function subirFoto(req, res) {
+  try {
+    if (!supabaseAdmin) {
+      return res.status(500).json({ error: 'SUPABASE_SERVICE_ROLE_KEY no configurada en el servidor' });
+    }
+
+    const { data: cuidador } = await db
+      .from('cuidadores')
+      .select('id, usuario_id')
+      .eq('id', req.params.id)
+      .single();
+
+    if (!cuidador) return res.status(404).json({ error: 'Cuidador no encontrado' });
+    if (!esAdmin(req.usuario) && !igual(cuidador.usuario_id, req.usuario.id)) {
+      return res.status(403).json({ error: 'No puedes actualizar la foto de otro cuidador' });
+    }
+
+    if (!req.file || !req.file.buffer) {
+      return res.status(400).json({ error: 'Debes enviar una imagen en el campo "foto"' });
+    }
+
+    const okBucket = await asegurarBucketFotos();
+    if (!okBucket) {
+      return res.status(500).json({ error: 'No se pudo preparar el almacenamiento de fotos' });
+    }
+
+    const ext = EXTENSIONES_FOTO[req.file.mimetype] || 'jpg';
+    const ruta = `cuidadores/perfil_${cuidador.id}.${ext}`;
+
+    // Limpiar posibles extensiones previas del mismo cuidador
+    const { data: existentes } = await supabaseAdmin.storage.from(BUCKET_FOTOS).list('cuidadores');
+    const aBorrar = (existentes || [])
+      .filter((f) => new RegExp(`^perfil_${cuidador.id}\\.`, 'i').test(f.name) && `cuidadores/${f.name}` !== ruta)
+      .map((f) => `cuidadores/${f.name}`);
+    if (aBorrar.length > 0) {
+      await supabaseAdmin.storage.from(BUCKET_FOTOS).remove(aBorrar);
+    }
+
+    const { error: uploadError } = await supabaseAdmin.storage
+      .from(BUCKET_FOTOS)
+      .upload(ruta, req.file.buffer, {
+        contentType: req.file.mimetype || 'image/jpeg',
+        upsert: true,
+      });
+
+    if (uploadError) {
+      return res.status(500).json({ error: `Error al subir foto: ${uploadError.message}` });
+    }
+
+    const { data: pub } = supabaseAdmin.storage.from(BUCKET_FOTOS).getPublicUrl(ruta);
+    const foto_url = `${pub.publicUrl}?v=${Date.now()}`;
+
+    res.json({
+      mensaje: 'Foto de perfil actualizada',
+      cuidador_id: cuidador.id,
+      foto_url,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
 module.exports = {
   obtenerCuidadoresDisponibles,
   listar,
@@ -338,4 +452,5 @@ module.exports = {
   listarDisponibles,
   cambiarDisponible,
   reportarUbicacion,
+  subirFoto,
 };

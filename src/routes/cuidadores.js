@@ -1,4 +1,5 @@
 const express = require('express');
+const multer = require('multer');
 const router = express.Router();
 const {
   listar,
@@ -10,8 +11,19 @@ const {
   listarDisponibles,
   cambiarDisponible,
   reportarUbicacion,
+  subirFoto,
 } = require('../controllers/cuidadoresController');
 const { autenticar } = require('../middleware/auth');
+
+const uploadFoto = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const permitidos = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (permitidos.includes(file.mimetype)) cb(null, true);
+    else cb(new Error('Solo se permiten imágenes JPG, PNG o WEBP'));
+  },
+});
 
 /**
  * @swagger
@@ -169,6 +181,39 @@ router.put('/:id/disponible', autenticar, cambiarDisponible);
  *         description: El cuidador no está disponible o tiene un servicio activo
  */
 router.put('/:id/ubicacion', autenticar, reportarUbicacion);
+
+/**
+ * @swagger
+ * /api/cuidadores/{id}/foto:
+ *   post:
+ *     summary: Subir o actualizar foto de perfil del cuidador
+ *     tags: [Cuidadores]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: integer }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         multipart/form-data:
+ *           schema:
+ *             type: object
+ *             required: [foto]
+ *             properties:
+ *               foto:
+ *                 type: string
+ *                 format: binary
+ *     responses:
+ *       200:
+ *         description: Foto de perfil actualizada
+ *       400:
+ *         description: Archivo inválido o faltante
+ *       403:
+ *         description: Sin permisos
+ */
+router.post('/:id/foto', autenticar, uploadFoto.single('foto'), subirFoto);
 
 /**
  * @swagger
