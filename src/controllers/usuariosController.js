@@ -88,4 +88,49 @@ async function eliminar(req, res) {
   res.json({ mensaje: 'Usuario eliminado' });
 }
 
-module.exports = { listar, obtener, crear, actualizar, eliminar };
+async function crearAdmin(req, res) {
+  try {
+    if (!esAdmin(req.usuario)) {
+      return res.status(403).json({ error: 'Solo los administradores pueden crear otros administradores' });
+    }
+
+    const nombre = String(req.body?.nombre || '').trim();
+    const correo = String(req.body?.correo || '').trim().toLowerCase();
+    const telefono = String(req.body?.telefono || '').trim();
+    const password = String(req.body?.password || '');
+
+    if (nombre.length < 2) {
+      return res.status(400).json({ error: 'El nombre debe tener al menos 2 caracteres' });
+    }
+    if (!correo || !correo.includes('@') || !correo.includes('.')) {
+      return res.status(400).json({ error: 'Ingresa un correo electrónico válido' });
+    }
+    if (password.length < 8 || password.length > 72) {
+      return res.status(400).json({ error: 'La contraseña debe tener entre 8 y 72 caracteres' });
+    }
+
+    const { data: existente } = await db
+      .from('usuarios')
+      .select('id')
+      .eq('correo', correo)
+      .maybeSingle();
+
+    if (existente) {
+      return res.status(409).json({ error: 'Ya existe una cuenta registrada con ese correo' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    const { data, error } = await db
+      .from('usuarios')
+      .insert([{ rol: 'admin', nombre, correo, telefono: telefono || null, password: passwordHash }])
+      .select('id, rol, nombre, correo, telefono, creado_en')
+      .single();
+
+    if (error) return res.status(400).json({ error: error.message });
+    res.status(201).json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+module.exports = { listar, obtener, crear, crearAdmin, actualizar, eliminar };

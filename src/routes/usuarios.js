@@ -4,6 +4,7 @@ const {
   listar,
   obtener,
   crear,
+  crearAdmin,
   actualizar,
   eliminar,
 } = require('../controllers/usuariosController');
@@ -19,6 +20,7 @@ const { autenticar } = require('../middleware/auth');
  *     responses: { 200: { description: OK } }
  */
 router.get('/', autenticar, listar);
+router.post('/admin', autenticar, crearAdmin);
 
 /**
  * @swagger
