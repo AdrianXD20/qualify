@@ -32,6 +32,13 @@ app.use(helmet.contentSecurityPolicy({
 }));
 
 app.use(compression());
+// Webhook de Stripe requiere raw body antes de express.json()
+app.post(
+  '/api/pagos/webhook',
+  express.raw({ type: 'application/json' }),
+  require('./src/controllers/pagosController').webhookStripe
+);
+
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 
@@ -677,6 +684,7 @@ app.use('/api/verificacion', require('./src/routes/verificacion'));
 app.use('/api/geocercas', require('./src/routes/geocercas'));
 app.use('/api/geocodificacion', require('./src/routes/geocodificacion'));
 app.use('/api/auth', require('./src/routes/auth'));
+app.use('/api/pagos', require('./src/routes/pagos'));
 
 // Health check para Render
 app.get('/health', (req, res) => {
