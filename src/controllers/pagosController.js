@@ -74,7 +74,7 @@ async function crearSetupIntent(req, res) {
     const customerId = await asegurarClienteStripe(stripe, req.usuario.id);
     const setupIntent = await stripe.setupIntents.create({
       customer: customerId,
-      payment_method_types: ['card'],
+      automatic_payment_methods: { enabled: true },
     });
 
     res.json({
