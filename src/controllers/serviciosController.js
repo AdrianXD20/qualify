@@ -7,7 +7,7 @@ const {
   permiteAbuelo,
   soloCampos,
 } = require('../utils/acceso');
-const { marcarCuidadorOcupado } = require('../utils/geolocalizacion');
+const { marcarCuidadorOcupado, servicioEnCurso } = require('../utils/geolocalizacion');
 const {
   obtenerServicioParaChat,
   chatHabilitado,
@@ -85,9 +85,10 @@ async function crear(req, res) {
   if (dbError) return res.status(400).json({ error: dbError.message });
   if (!data) return res.status(500).json({ error: 'No se pudo crear el servicio' });
 
-  // Al confirmar una cita el cuidador deja de estar libre y desaparece del mapa.
+  // Solo una cita en curso deja al cuidador ocupado. Una cita futura no debe
+  // apagarlo ni borrar su ubicación actual.
   const estado = data.estado || 'activo';
-  if (estado !== 'cancelado' && estado !== 'completado') {
+  if (estado !== 'cancelado' && estado !== 'completado' && servicioEnCurso(data)) {
     await marcarCuidadorOcupado(data.cuidador_id, req.app.get('io'));
   }
 
@@ -124,8 +125,9 @@ async function actualizar(req, res) {
 
   if (error) return res.status(400).json({ error: error.message });
 
-  // Si la cita queda activa, el cuidador deja de aparecer como libre.
-  if (data.estado === 'activo') {
+  // Si la cita queda activa y ya está en curso, el cuidador deja de aparecer
+  // como libre. Si es para más adelante, conserva su disponibilidad y GPS.
+  if (data.estado === 'activo' && servicioEnCurso(data)) {
     await marcarCuidadorOcupado(data.cuidador_id, req.app.get('io'));
   }
 

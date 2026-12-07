@@ -6,6 +6,17 @@ const { geocodificarInversa } = require('../services/geocodificacion');
 const PASO_LATITUD = 0.0018;
 const DIRECCION_TTL_MS = 5 * 60 * 1000;
 
+// Una cita solo ocupa al cuidador mientras está en curso. Las citas futuras o
+// ya vencidas no deben ocultarlo del mapa ni bloquear el reporte de su GPS.
+function servicioEnCurso(servicio, ahora = Date.now()) {
+  if (!servicio) return false;
+  const inicio = servicio.inicio ? new Date(servicio.inicio).getTime() : NaN;
+  const fin = servicio.fin ? new Date(servicio.fin).getTime() : NaN;
+  const inicioOk = Number.isFinite(inicio) ? inicio <= ahora : true;
+  const finOk = Number.isFinite(fin) ? fin >= ahora : true;
+  return inicioOk && finOk;
+}
+
 function redondearCoordenadas(latitud, longitud) {
   const lat = Number(latitud);
   const lng = Number(longitud);
@@ -78,4 +89,4 @@ async function refrescarDireccionLibre(cuidadorId, latitud, longitud) {
   }
 }
 
-module.exports = { redondearCoordenadas, marcarCuidadorOcupado, refrescarDireccionLibre };
+module.exports = { redondearCoordenadas, servicioEnCurso, marcarCuidadorOcupado, refrescarDireccionLibre };

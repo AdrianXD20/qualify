@@ -1,7 +1,7 @@
 const { db, supabaseAdmin } = require('../config/supabase');
 const { esquemaCuidador } = require('../models/Cuidador');
 const { esAdmin, igual, soloCampos } = require('../utils/acceso');
-const { redondearCoordenadas, refrescarDireccionLibre } = require('../utils/geolocalizacion');
+const { redondearCoordenadas, servicioEnCurso, refrescarDireccionLibre } = require('../utils/geolocalizacion');
 
 // Una ubicación deja de mostrarse si el cuidador no la actualiza en 2 minutos.
 const MAX_ANTIGUEDAD_MS = 2 * 60 * 1000;
@@ -90,11 +90,7 @@ async function obtenerCuidadoresDisponibles() {
   const ahora = Date.now();
   const ocupados = new Set(
     (servicios || [])
-      .filter(
-        (servicio) =>
-          (!servicio.inicio || new Date(servicio.inicio).getTime() <= ahora) &&
-          (!servicio.fin || new Date(servicio.fin).getTime() >= ahora)
-      )
+      .filter((servicio) => servicioEnCurso(servicio, ahora))
       .map((servicio) => String(servicio.cuidador_id))
   );
 
@@ -329,15 +325,16 @@ async function reportarUbicacion(req, res) {
     return res.status(409).json({ error: 'Activa "Estoy disponible" antes de compartir tu ubicación' });
   }
 
-  const { data: servicioActivo } = await db
+  // Solo una cita en curso impide compartir ubicación. Las citas futuras o ya
+  // vencidas que siguen marcadas como "activo" no deben bloquear el GPS.
+  const { data: serviciosActivos } = await db
     .from('servicios')
-    .select('id')
+    .select('id, inicio, fin')
     .eq('cuidador_id', req.params.id)
-    .eq('estado', 'activo')
-    .limit(1);
+    .eq('estado', 'activo');
 
-  if (servicioActivo && servicioActivo.length > 0) {
-    return res.status(409).json({ error: 'Tienes un servicio activo; ya no apareces en el mapa' });
+  if ((serviciosActivos || []).some((servicio) => servicioEnCurso(servicio))) {
+    return res.status(409).json({ error: 'Tienes un servicio en curso; ya no apareces en el mapa' });
   }
 
   const aproximada = redondearCoordenadas(latitud, longitud);

@@ -153,9 +153,10 @@ router.put('/:id/disponible', autenticar, cambiarDisponible);
  *   put:
  *     summary: Reportar la ubicación del cuidador mientras está disponible
  *     description: >
- *       Requiere tener "disponible" activo y el perfil verificado. La ubicación
- *       se guarda redondeada a ~200 m y se emite por Socket.io al evento
- *       "ubicacion_cuidador_libre" en la sala "cuidadores_libres".
+ *       Requiere tener "disponible" activo, el perfil verificado y no tener un
+ *       servicio en curso. Las citas futuras o vencidas no bloquean el reporte.
+ *       La ubicación se guarda redondeada a ~200 m y se emite por Socket.io al
+ *       evento "ubicacion_cuidador_libre" en la sala "cuidadores_libres".
  *     tags: [Cuidadores libres]
  *     security: [{ bearerAuth: [] }]
  *     parameters:
@@ -178,7 +179,7 @@ router.put('/:id/disponible', autenticar, cambiarDisponible);
  *       200:
  *         description: Ubicación aproximada actualizada
  *       409:
- *         description: El cuidador no está disponible o tiene un servicio activo
+ *         description: El cuidador no está disponible o tiene un servicio en curso
  */
 router.put('/:id/ubicacion', autenticar, reportarUbicacion);
 
