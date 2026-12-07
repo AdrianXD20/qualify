@@ -8,6 +8,7 @@ const {
   crearPaymentIntent,
   confirmarPago,
   crearOnboardingConnect,
+  estadoConnect,
   resumenCuidador,
   resumenAdmin,
   actualizarEstadoAdmin,
@@ -23,6 +24,22 @@ router.delete('/metodos/:pmId', autenticar, eliminarMetodo);
 router.post('/crear-intent', autenticar, crearPaymentIntent);
 router.post('/confirmar', autenticar, confirmarPago);
 router.post('/connect/onboarding', autenticar, crearOnboardingConnect);
+
+/**
+ * @swagger
+ * /api/pagos/connect/estado:
+ *   get:
+ *     summary: Consultar si el cuidador ya terminó su onboarding de Stripe Connect
+ *     tags: [Pagos]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Estado de la cuenta Connect, requisitos pendientes y si puede recibir transferencias
+ *       404:
+ *         description: Perfil de cuidador no encontrado
+ */
+router.get('/connect/estado', autenticar, estadoConnect);
 
 /**
  * @swagger

@@ -7,6 +7,7 @@ const {
   obtenerStripe,
   calcularDesglose,
   estadoPagoDesdeStripe,
+  cuentaConnectLista,
 } = require('../utils/pagos');
 
 function emitirEstadoPago(req, payload) {
@@ -14,6 +15,19 @@ function emitirEstadoPago(req, payload) {
   if (io) {
     io.emit('pago_actualizado', payload);
   }
+}
+
+async function guardarEstadoConnect(cuidadorId, accountId, account) {
+  const onboarded = cuentaConnectLista(account);
+  let query = db.from('cuidadores').update({ stripe_onboarded: onboarded });
+  if (cuidadorId) query = query.eq('id', cuidadorId);
+  else query = query.eq('stripe_account_id', accountId);
+
+  const { error } = await query;
+  if (error) {
+    console.warn('[pagos] No se pudo guardar el estado de Stripe Connect:', error.message);
+  }
+  return onboarded;
 }
 
 async function asegurarClienteStripe(stripe, usuarioId) {
@@ -307,6 +321,14 @@ async function webhookStripe(req, res) {
 
   try {
     const obj = event.data.object;
+
+    // Stripe avisa cuando el cuidador termina (o pierde) su onboarding Connect.
+    if (event.type === 'account.updated') {
+      const cuidadorId = Number(obj?.metadata?.cuidador_id) || null;
+      const onboarded = await guardarEstadoConnect(cuidadorId, obj.id, obj);
+      return res.json({ received: true, connect_onboarded: onboarded });
+    }
+
     const servicioId = Number(obj?.metadata?.servicio_id);
 
     if (servicioId) {
@@ -368,7 +390,7 @@ async function crearOnboardingConnect(req, res) {
 
     const { data: cuidador } = await db
       .from('cuidadores')
-      .select('id, usuario_id, stripe_account_id')
+      .select('id, usuario_id, stripe_account_id, stripe_onboarded')
       .eq('usuario_id', req.usuario.id)
       .maybeSingle();
 
@@ -391,6 +413,10 @@ async function crearOnboardingConnect(req, res) {
         .eq('id', cuidador.id);
     }
 
+    // Refresca el estado real de la cuenta antes de mandar al onboarding.
+    const cuenta = await stripe.accounts.retrieve(accountId);
+    const onboarded = await guardarEstadoConnect(cuidador.id, accountId, cuenta);
+
     const baseUrl = process.env.FRONTEND_URL || 'https://qualify-mo00.onrender.com';
     const accountLink = await stripe.accountLinks.create({
       account: accountId,
@@ -399,7 +425,59 @@ async function crearOnboardingConnect(req, res) {
       type: 'account_onboarding',
     });
 
-    res.json({ url: accountLink.url, stripe_account_id: accountId });
+    res.json({
+      url: accountLink.url,
+      stripe_account_id: accountId,
+      stripe_onboarded: onboarded,
+      requisitos_pendientes: cuenta.requirements?.currently_due || [],
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+// GET /api/pagos/connect/estado
+async function estadoConnect(req, res) {
+  try {
+    const stripe = obtenerStripe();
+    if (!stripe) {
+      return res.status(503).json({ error: 'STRIPE_SECRET_KEY no configurada en el servidor' });
+    }
+
+    const { data: cuidador } = await db
+      .from('cuidadores')
+      .select('id, stripe_account_id, stripe_onboarded')
+      .eq('usuario_id', req.usuario.id)
+      .maybeSingle();
+
+    if (!cuidador) {
+      return res.status(404).json({ error: 'Perfil de cuidador no encontrado' });
+    }
+
+    if (!cuidador.stripe_account_id) {
+      return res.json({
+        conectado: false,
+        stripe_onboarded: false,
+        stripe_account_id: null,
+        requisitos_pendientes: [],
+      });
+    }
+
+    const cuenta = await stripe.accounts.retrieve(cuidador.stripe_account_id);
+    const onboarded = await guardarEstadoConnect(
+      cuidador.id,
+      cuidador.stripe_account_id,
+      cuenta
+    );
+
+    res.json({
+      conectado: onboarded,
+      stripe_onboarded: onboarded,
+      stripe_account_id: cuidador.stripe_account_id,
+      details_submitted: Boolean(cuenta.details_submitted),
+      payouts_enabled: Boolean(cuenta.payouts_enabled),
+      requisitos_pendientes: cuenta.requirements?.currently_due || [],
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -731,6 +809,7 @@ module.exports = {
   confirmarPago,
   webhookStripe,
   crearOnboardingConnect,
+  estadoConnect,
   resumenCuidador,
   resumenAdmin,
   actualizarEstadoAdmin,

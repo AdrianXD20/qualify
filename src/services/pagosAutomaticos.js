@@ -4,6 +4,7 @@ const {
   obtenerStripe,
   calcularDesglose,
   estadoPagoDesdeStripe,
+  cuentaConnectLista,
 } = require('../utils/pagos');
 
 const INTERVALO_MS = Math.max(60_000, Number(process.env.PAGOS_AUTO_INTERVALO_MS) || 5 * 60 * 1000);
@@ -214,7 +215,24 @@ async function liquidarServiciosPagados(stripe, io, opciones = {}) {
         continue;
       }
 
-      if (!cuidador?.stripe_account_id || cuidador.stripe_onboarded !== true) {
+      let connectListo = Boolean(cuidador?.stripe_account_id && cuidador.stripe_onboarded === true);
+      if (cuidador?.stripe_account_id && !connectListo) {
+        try {
+          const cuenta = await stripe.accounts.retrieve(cuidador.stripe_account_id);
+          connectListo = cuentaConnectLista(cuenta);
+          if (connectListo) {
+            cuidador.stripe_onboarded = true;
+            await db
+              .from('cuidadores')
+              .update({ stripe_onboarded: true })
+              .eq('id', cuidador.id);
+          }
+        } catch (err) {
+          console.warn('[pagos-auto] No se pudo verificar Connect:', err.message);
+        }
+      }
+
+      if (!connectListo) {
         if (forzarManual) await marcarLiquidado(servicio);
         else requierenConnect += 1;
         continue;

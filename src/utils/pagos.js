@@ -22,10 +22,20 @@ function estadoPagoDesdeStripe(status) {
   return 'en_proceso';
 }
 
+function cuentaConnectLista(account) {
+  const transfers = account?.capabilities?.transfers;
+  return Boolean(
+    account?.details_submitted &&
+      account?.payouts_enabled &&
+      (transfers === 'active' || transfers === true)
+  );
+}
+
 module.exports = {
   COMISION_PORCENTAJE,
   MONEDA,
   obtenerStripe,
   calcularDesglose,
   estadoPagoDesdeStripe,
+  cuentaConnectLista,
 };
