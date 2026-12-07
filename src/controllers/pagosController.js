@@ -400,21 +400,32 @@ async function crearOnboardingConnect(req, res) {
 
     let accountId = cuidador.stripe_account_id;
     if (!accountId) {
-      // Stripe ya no permite crear cuentas Connect nuevas con el campo legacy
-      // `type`. Se usa `controller` con la misma configuración de una cuenta
-      // Express: Stripe cobra los requisitos y asume el riesgo de saldos
-      // negativos, mientras la plataforma paga las comisiones.
-      const account = await stripe.accounts.create({
-        country: 'MX',
-        email: req.usuario?.correo || undefined,
-        capabilities: { transfers: { requested: true } },
-        controller: {
-          losses: { payments: 'stripe' },
-          fees: { payer: 'application' },
-          requirement_collection: 'stripe',
-          stripe_dashboard: { type: 'express' },
+      // Stripe ya no permite crear cuentas Connect nuevas con Accounts v1.
+      // Se usa Accounts v2 con la configuración `recipient`, que es la que
+      // corresponde a los cargos destino (destination charges) de la
+      // plataforma. Stripe recopila los requisitos y asume el riesgo de
+      // saldos negativos; la plataforma paga las comisiones.
+      const account = await stripe.v2.core.accounts.create({
+        contact_email: req.usuario?.correo || `cuidador-${cuidador.id}@qualify.local`,
+        identity: { country: 'MX', entity_type: 'individual' },
+        configuration: {
+          recipient: {
+            capabilities: {
+              stripe_balance: { stripe_transfers: { requested: true } },
+            },
+          },
         },
+        defaults: {
+          currency: 'mxn',
+          locales: ['es-419'],
+          responsibilities: {
+            fees_collector: 'application',
+            losses_collector: 'stripe',
+          },
+        },
+        dashboard: 'none',
         metadata: { cuidador_id: String(cuidador.id) },
+        include: ['configuration.recipient', 'requirements', 'defaults', 'identity'],
       });
       accountId = account.id;
       await db
@@ -428,11 +439,15 @@ async function crearOnboardingConnect(req, res) {
     const onboarded = await guardarEstadoConnect(cuidador.id, accountId, cuenta);
 
     const baseUrl = process.env.FRONTEND_URL || 'https://qualify-mo00.onrender.com';
-    const accountLink = await stripe.accountLinks.create({
+    const accountLink = await stripe.v2.core.accountLinks.create({
       account: accountId,
-      refresh_url: `${baseUrl}?connect=refresh`,
-      return_url: `${baseUrl}?connect=success`,
-      type: 'account_onboarding',
+      use_case: {
+        type: 'account_onboarding',
+        account_onboarding: {
+          refresh_url: `${baseUrl}?connect=refresh`,
+          return_url: `${baseUrl}?connect=success`,
+        },
+      },
     });
 
     res.json({
