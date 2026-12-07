@@ -400,10 +400,20 @@ async function crearOnboardingConnect(req, res) {
 
     let accountId = cuidador.stripe_account_id;
     if (!accountId) {
+      // Stripe ya no permite crear cuentas Connect nuevas con el campo legacy
+      // `type`. Se usa `controller` con la misma configuración de una cuenta
+      // Express: Stripe cobra los requisitos y asume el riesgo de saldos
+      // negativos, mientras la plataforma paga las comisiones.
       const account = await stripe.accounts.create({
-        type: 'express',
         country: 'MX',
+        email: req.usuario?.correo || undefined,
         capabilities: { transfers: { requested: true } },
+        controller: {
+          losses: { payments: 'stripe' },
+          fees: { payer: 'application' },
+          requirement_collection: 'stripe',
+          stripe_dashboard: { type: 'express' },
+        },
         metadata: { cuidador_id: String(cuidador.id) },
       });
       accountId = account.id;
