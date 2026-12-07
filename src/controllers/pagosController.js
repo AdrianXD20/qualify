@@ -403,8 +403,9 @@ async function crearOnboardingConnect(req, res) {
       // Stripe ya no permite crear cuentas Connect nuevas con Accounts v1.
       // Se usa Accounts v2 con la configuración `recipient`, que es la que
       // corresponde a los cargos destino (destination charges) de la
-      // plataforma. Stripe recopila los requisitos y asume el riesgo de
-      // saldos negativos; la plataforma paga las comisiones.
+      // plataforma. La configuración equivale a una cuenta Express: Stripe
+      // recopila los requisitos y la plataforma asume el riesgo de saldos
+      // negativos y las comisiones.
       const account = await stripe.v2.core.accounts.create({
         contact_email: req.usuario?.correo || `cuidador-${cuidador.id}@qualify.local`,
         identity: { country: 'MX', entity_type: 'individual' },
@@ -420,10 +421,10 @@ async function crearOnboardingConnect(req, res) {
           locales: ['es-419'],
           responsibilities: {
             fees_collector: 'application',
-            losses_collector: 'stripe',
+            losses_collector: 'application',
           },
         },
-        dashboard: 'none',
+        dashboard: 'express',
         metadata: { cuidador_id: String(cuidador.id) },
         include: ['configuration.recipient', 'requirements', 'defaults', 'identity'],
       });
