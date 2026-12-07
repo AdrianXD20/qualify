@@ -41,9 +41,13 @@ router.get('/', autenticar, listar);
  *   get:
  *     summary: Cuidadores libres en el mapa (ubicación aproximada ~200 m)
  *     description: >
- *       Devuelve únicamente cuidadores verificados que activaron "Estoy disponible",
- *       con una ubicación actualizada en los últimos 2 minutos y sin un servicio
- *       activo en este momento. Las coordenadas vienen redondeadas a ~200 m.
+ *       Devuelve únicamente cuidadores verificados que activaron "Estoy disponible"
+ *       y sin un servicio activo en este momento. Para la app de familias y
+ *       cuidadores requiere además una ubicación actualizada en los últimos
+ *       2 minutos. Para un administrador incluye también a los cuidadores
+ *       activos sin GPS reciente y, si existe, usa su última ubicación conocida
+ *       del seguimiento de servicios (hasta 7 días). Las coordenadas vienen
+ *       redondeadas a ~200 m.
  *     tags: [Cuidadores libres]
  *     security: [{ bearerAuth: [] }]
  *     responses:
@@ -63,15 +67,22 @@ router.get('/', autenticar, listar);
  *                   especialidades: { type: string, example: Baño, alimentación }
  *                   tarifa_hora: { type: number, example: 150 }
  *                   anios_experiencia: { type: integer, example: 5 }
- *                   latitud: { type: number, example: 19.432 }
- *                   longitud: { type: number, example: -99.133 }
- *                   precision_metros: { type: integer, example: 200 }
+ *                   latitud: { type: number, nullable: true, example: 19.432 }
+ *                   longitud: { type: number, nullable: true, example: -99.133 }
+ *                   precision_metros: { type: integer, nullable: true, example: 200 }
  *                   direccion_formateada:
  *                     type: string
  *                     nullable: true
  *                     description: Dirección aproximada; puede ser null mientras el backend la resuelve
  *                     example: Calle 60, Centro, Mérida, Yucatán, 97000, México
- *                   actualizado_en: { type: string, format: date-time }
+ *                   actualizado_en: { type: string, format: date-time, nullable: true }
+ *                   ubicacion_disponible:
+ *                     type: boolean
+ *                     description: true si el cuidador reportó GPS libre en los últimos 2 minutos
+ *                   ubicacion_origen:
+ *                     type: string
+ *                     nullable: true
+ *                     description: "ultima_conocida (solo admin) cuando se usa el seguimiento de un servicio"
  */
 router.get('/mapa', autenticar, mapa);
 

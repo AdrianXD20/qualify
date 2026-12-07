@@ -5,6 +5,9 @@ const { redondearCoordenadas, servicioEnCurso, refrescarDireccionLibre } = requi
 
 // Una ubicación deja de mostrarse si el cuidador no la actualiza en 2 minutos.
 const MAX_ANTIGUEDAD_MS = 2 * 60 * 1000;
+// El admin puede ver la última ubicación conocida (reportada durante un
+// servicio) aunque no haya un GPS libre reciente, con hasta 7 días de antigüedad.
+const MAX_ULTIMA_UBICACION_MS = 7 * 24 * 60 * 60 * 1000;
 const BUCKET_FOTOS = 'fotos-perfil';
 const EXTENSIONES_FOTO = {
   'image/jpeg': 'jpg',
@@ -60,7 +63,7 @@ async function listar(req, res) {
   res.json((data || []).map((c) => ({ ...c, foto_url: fotosMap.get(String(c.id)) || null })));
 }
 
-async function obtenerCuidadoresDisponibles() {
+async function obtenerCuidadoresDisponibles({ soloConUbicacion = true } = {}) {
   const { data: cuidadores, error } = await db
     .from('cuidadores')
     .select('id, usuario_id, titulo, descripcion, especialidades, tarifa_hora, anios_experiencia')
@@ -105,7 +108,8 @@ async function obtenerCuidadoresDisponibles() {
 
   const libres = cuidadores.filter(
     (cuidador) =>
-      !ocupados.has(String(cuidador.id)) && ubicacionesVigentes.has(String(cuidador.id))
+      !ocupados.has(String(cuidador.id)) &&
+      (!soloConUbicacion || ubicacionesVigentes.has(String(cuidador.id)))
   );
 
   if (libres.length === 0) return [];
@@ -124,10 +128,9 @@ async function obtenerCuidadoresDisponibles() {
 
   return libres.map((cuidador) => {
     const ubicacion = ubicacionesVigentes.get(String(cuidador.id));
-    const { latitud, longitud, precision_metros } = redondearCoordenadas(
-      ubicacion.latitud,
-      ubicacion.longitud
-    );
+    const coordenadas = ubicacion
+      ? redondearCoordenadas(ubicacion.latitud, ubicacion.longitud)
+      : { latitud: null, longitud: null, precision_metros: null };
 
     return {
       cuidador_id: cuidador.id,
@@ -139,11 +142,12 @@ async function obtenerCuidadoresDisponibles() {
       tarifa_hora: cuidador.tarifa_hora,
       anios_experiencia: cuidador.anios_experiencia,
       disponible: true,
-      latitud,
-      longitud,
-      precision_metros,
-      direccion_formateada: ubicacion.direccion_formateada || null,
-      actualizado_en: ubicacion.actualizado_en,
+      latitud: coordenadas.latitud,
+      longitud: coordenadas.longitud,
+      precision_metros: coordenadas.precision_metros,
+      direccion_formateada: ubicacion?.direccion_formateada || null,
+      actualizado_en: ubicacion?.actualizado_en || null,
+      ubicacion_disponible: Boolean(ubicacion),
     };
   });
 }
@@ -154,6 +158,27 @@ async function listarDisponibles(req, res) {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+}
+
+// Para el panel de admin: última posición conocida de cada cuidador, tomada del
+// seguimiento de sus servicios. No se usa en el mapa público de la app.
+async function obtenerUltimasUbicacionesConocidas(ids) {
+  const mapa = new Map();
+  if (!ids.length) return mapa;
+
+  const { data, error } = await db
+    .from('ubicaciones')
+    .select('cuidador_id, latitud, longitud, precision_metros, fecha')
+    .in('cuidador_id', ids)
+    .order('fecha', { ascending: false });
+
+  if (error) return mapa;
+
+  for (const ubicacion of data || []) {
+    const key = String(ubicacion.cuidador_id);
+    if (!mapa.has(key)) mapa.set(key, ubicacion);
+  }
+  return mapa;
 }
 
 async function obtener(req, res) {
@@ -240,7 +265,40 @@ async function eliminar(req, res) {
 // y sin un servicio activo en este momento.
 async function mapa(req, res) {
   try {
-    res.json(await obtenerCuidadoresDisponibles());
+    const paraAdmin = esAdmin(req.usuario);
+    // El admin ve a todos los cuidadores activos aunque no hayan reportado GPS
+    // reciente; la app (familias/cuidadores) mantiene el filtro estricto.
+    const cuidadores = await obtenerCuidadoresDisponibles({
+      soloConUbicacion: !paraAdmin,
+    });
+
+    if (!paraAdmin) return res.json(cuidadores);
+
+    const sinUbicacionReciente = cuidadores.filter((c) => !c.ubicacion_disponible);
+    if (sinUbicacionReciente.length > 0) {
+      const ultimas = await obtenerUltimasUbicacionesConocidas(
+        sinUbicacionReciente.map((c) => c.cuidador_id)
+      );
+      const ahora = Date.now();
+
+      for (const cuidador of sinUbicacionReciente) {
+        const ubicacion = ultimas.get(String(cuidador.cuidador_id));
+        if (!ubicacion) continue;
+
+        const fecha = new Date(ubicacion.fecha).getTime();
+        if (!Number.isFinite(fecha) || ahora - fecha > MAX_ULTIMA_UBICACION_MS) continue;
+        if (ubicacion.latitud == null || ubicacion.longitud == null) continue;
+
+        const coordenadas = redondearCoordenadas(ubicacion.latitud, ubicacion.longitud);
+        cuidador.latitud = coordenadas.latitud;
+        cuidador.longitud = coordenadas.longitud;
+        cuidador.precision_metros = coordenadas.precision_metros;
+        cuidador.actualizado_en = new Date(fecha).toISOString();
+        cuidador.ubicacion_origen = 'ultima_conocida';
+      }
+    }
+
+    res.json(cuidadores);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
