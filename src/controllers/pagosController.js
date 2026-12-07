@@ -430,7 +430,7 @@ function opcionesCuentaConnect(correo, cuidadorId, modo) {
       currency: 'mxn',
       locales: ['es-419'],
       responsibilities: {
-        fees_collector: 'application',
+        fees_collector: 'stripe',
         losses_collector: 'stripe',
       },
     },
@@ -479,7 +479,7 @@ async function crearOnboardingConnect(req, res) {
           accountId = account.id;
           break;
         } catch (err) {
-          errores.push(`${modo}: ${err.message}`);
+          errores.push(`${modo}${err.code ? ` (${err.code})` : ''}: ${err.message}`);
         }
       }
 
