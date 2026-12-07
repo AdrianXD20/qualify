@@ -166,17 +166,24 @@ async function obtenerUltimasUbicacionesConocidas(ids) {
   const mapa = new Map();
   if (!ids.length) return mapa;
 
-  const { data, error } = await db
-    .from('ubicaciones')
-    .select('cuidador_id, latitud, longitud, precision_metros, fecha')
-    .in('cuidador_id', ids)
-    .order('fecha', { ascending: false });
+  const resultados = await Promise.all(
+    ids.map(async (cuidadorId) => {
+      const { data, error } = await db
+        .from('ubicaciones')
+        .select('cuidador_id, latitud, longitud, precision_metros, fecha')
+        .eq('cuidador_id', cuidadorId)
+        .order('fecha', { ascending: false })
+        .limit(1)
+        .maybeSingle();
 
-  if (error) return mapa;
+      if (error || !data) return null;
+      return data;
+    })
+  );
 
-  for (const ubicacion of data || []) {
-    const key = String(ubicacion.cuidador_id);
-    if (!mapa.has(key)) mapa.set(key, ubicacion);
+  for (const ubicacion of resultados) {
+    if (!ubicacion) continue;
+    mapa.set(String(ubicacion.cuidador_id), ubicacion);
   }
   return mapa;
 }
