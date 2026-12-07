@@ -380,6 +380,71 @@ async function webhookStripe(req, res) {
   }
 }
 
+// Opciones para crear una cuenta Connect v2. Se intenta primero el modo
+// marketplace (la plataforma asume el riesgo, válido para cargos destino) y,
+// si la plataforma está obligada a Managed Risk, se usa la configuración
+// merchant + recipient que Stripe exige en ese caso.
+function opcionesCuentaConnect(correo, cuidadorId, modo) {
+  const base = {
+    contact_email: correo,
+    identity: { country: 'MX', entity_type: 'individual' },
+    metadata: { cuidador_id: String(cuidadorId) },
+  };
+
+  if (modo === 'marketplace') {
+    return {
+      ...base,
+      configuration: {
+        recipient: {
+          capabilities: {
+            stripe_balance: { stripe_transfers: { requested: true } },
+          },
+        },
+      },
+      defaults: {
+        currency: 'mxn',
+        locales: ['es-419'],
+        responsibilities: {
+          fees_collector: 'application',
+          losses_collector: 'application',
+        },
+      },
+      dashboard: 'express',
+      include: ['configuration.recipient', 'requirements', 'defaults', 'identity'],
+    };
+  }
+
+  return {
+    ...base,
+    configuration: {
+      merchant: {
+        capabilities: { card_payments: { requested: true } },
+      },
+      recipient: {
+        capabilities: {
+          stripe_balance: { stripe_transfers: { requested: true } },
+        },
+      },
+    },
+    defaults: {
+      currency: 'mxn',
+      locales: ['es-419'],
+      responsibilities: {
+        fees_collector: 'application',
+        losses_collector: 'stripe',
+      },
+    },
+    dashboard: 'full',
+    include: [
+      'configuration.merchant',
+      'configuration.recipient',
+      'requirements',
+      'defaults',
+      'identity',
+    ],
+  };
+}
+
 // POST /api/pagos/connect/onboarding (para que el cuidador conecte su cuenta bancaria)
 async function crearOnboardingConnect(req, res) {
   try {
@@ -401,34 +466,27 @@ async function crearOnboardingConnect(req, res) {
     let accountId = cuidador.stripe_account_id;
     if (!accountId) {
       // Stripe ya no permite crear cuentas Connect nuevas con Accounts v1.
-      // Se usa Accounts v2 con la configuración `recipient`, que es la que
-      // corresponde a los cargos destino (destination charges) de la
-      // plataforma. La configuración equivale a una cuenta Express: Stripe
-      // recopila los requisitos y la plataforma asume el riesgo de saldos
-      // negativos y las comisiones.
-      const account = await stripe.v2.core.accounts.create({
-        contact_email: req.usuario?.correo || `cuidador-${cuidador.id}@qualify.local`,
-        identity: { country: 'MX', entity_type: 'individual' },
-        configuration: {
-          recipient: {
-            capabilities: {
-              stripe_balance: { stripe_transfers: { requested: true } },
-            },
-          },
-        },
-        defaults: {
-          currency: 'mxn',
-          locales: ['es-419'],
-          responsibilities: {
-            fees_collector: 'application',
-            losses_collector: 'application',
-          },
-        },
-        dashboard: 'express',
-        metadata: { cuidador_id: String(cuidador.id) },
-        include: ['configuration.recipient', 'requirements', 'defaults', 'identity'],
-      });
-      accountId = account.id;
+      // Se usa Accounts v2 y se prueban las dos configuraciones válidas según
+      // el modelo de responsabilidad que tenga la plataforma en Stripe.
+      const correo = req.usuario?.correo || `cuidador-${cuidador.id}@qualify.local`;
+      const errores = [];
+
+      for (const modo of ['marketplace', 'managed_risk']) {
+        try {
+          const account = await stripe.v2.core.accounts.create(
+            opcionesCuentaConnect(correo, cuidador.id, modo)
+          );
+          accountId = account.id;
+          break;
+        } catch (err) {
+          errores.push(`${modo}: ${err.message}`);
+        }
+      }
+
+      if (!accountId) {
+        throw new Error(`No se pudo crear la cuenta Connect. ${errores.join(' | ')}`);
+      }
+
       await db
         .from('cuidadores')
         .update({ stripe_account_id: accountId })
