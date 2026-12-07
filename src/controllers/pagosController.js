@@ -1,21 +1,13 @@
-const Stripe = require('stripe');
 const { db } = require('../config/supabase');
 const { esAdmin, igual } = require('../utils/acceso');
-
-const COMISION_PORCENTAJE = 5;
-
-function obtenerStripe() {
-  const key = process.env.STRIPE_SECRET_KEY;
-  if (!key) return null;
-  return new Stripe(key);
-}
-
-function calcularDesglose(total) {
-  const montoTotal = Math.round(Number(total) * 100) / 100;
-  const comisionPlataforma = Math.round(montoTotal * (COMISION_PORCENTAJE / 100) * 100) / 100;
-  const montoCuidador = Math.round((montoTotal - comisionPlataforma) * 100) / 100;
-  return { montoTotal, comisionPlataforma, montoCuidador };
-}
+const pagosAutomaticos = require('../services/pagosAutomaticos');
+const {
+  COMISION_PORCENTAJE,
+  MONEDA,
+  obtenerStripe,
+  calcularDesglose,
+  estadoPagoDesdeStripe,
+} = require('../utils/pagos');
 
 function emitirEstadoPago(req, payload) {
   const io = req.app?.get('io');
@@ -59,7 +51,7 @@ async function obtenerConfig(req, res) {
     publishableKey: process.env.STRIPE_PUBLISHABLE_KEY || null,
     comisionPorcentaje: COMISION_PORCENTAJE,
     stripeConfigurado: Boolean(process.env.STRIPE_SECRET_KEY),
-    moneda: 'mxn',
+    moneda: MONEDA,
   });
 }
 
@@ -182,7 +174,7 @@ async function crearPaymentIntent(req, res) {
 
     const intentParams = {
       amount: amountCentavos,
-      currency: 'mxn',
+      currency: MONEDA,
       customer: customerId,
       automatic_payment_methods: paymentMethodId ? undefined : { enabled: true },
       ...(paymentMethodId
@@ -209,12 +201,7 @@ async function crearPaymentIntent(req, res) {
 
     const paymentIntent = await stripe.paymentIntents.create(intentParams);
 
-    const nuevoEstado =
-      paymentIntent.status === 'succeeded'
-        ? 'pagado'
-        : paymentIntent.status === 'canceled'
-          ? 'cancelado'
-          : 'en_proceso';
+    const nuevoEstado = estadoPagoDesdeStripe(paymentIntent.status);
 
     await db
       .from('servicios')
@@ -264,13 +251,10 @@ async function confirmarPago(req, res) {
       return res.status(400).json({ error: 'servicio_id y payment_intent_id son requeridos' });
     }
 
-    const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
-    const estadoPago =
-      paymentIntent.status === 'succeeded'
-        ? 'pagado'
-        : paymentIntent.status === 'canceled'
-          ? 'cancelado'
-          : 'en_proceso';
+    const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId, {
+      expand: ['latest_charge'],
+    });
+    const estadoPago = estadoPagoDesdeStripe(paymentIntent.status);
 
     const { data: servicio, error } = await db
       .from('servicios')
@@ -286,19 +270,7 @@ async function confirmarPago(req, res) {
     if (error) return res.status(400).json({ error: error.message });
 
     if (estadoPago === 'pagado') {
-      const { montoTotal, comisionPlataforma, montoCuidador } = calcularDesglose(servicio.total || 0);
-      await db.from('pagos_historial').insert([
-        {
-          servicio_id: servicio.id,
-          usuario_id: req.usuario.id,
-          cuidador_id: servicio.cuidador_id,
-          stripe_payment_intent_id: paymentIntent.id,
-          monto_total: montoTotal,
-          comision_plataforma: comisionPlataforma,
-          monto_cuidador: montoCuidador,
-          estado: 'pagado',
-        },
-      ]);
+      await pagosAutomaticos.registrarHistorial(servicio, paymentIntent);
     }
 
     emitirEstadoPago(req, {
@@ -354,10 +326,24 @@ async function webhookStripe(req, res) {
       }
 
       if (nuevoEstado) {
-        await db
+        const { data: servicio } = await db
           .from('servicios')
           .update({ estado_pago: nuevoEstado, ...extra })
-          .eq('id', servicioId);
+          .eq('id', servicioId)
+          .select('id, abuelo_id, cuidador_id, total, stripe_payment_intent_id')
+          .maybeSingle();
+
+        if (nuevoEstado === 'pagado' && servicio) {
+          try {
+            const intent = await stripe.paymentIntents.retrieve(
+              servicio.stripe_payment_intent_id || obj.id,
+              { expand: ['latest_charge'] }
+            );
+            await pagosAutomaticos.registrarHistorial(servicio, intent);
+          } catch (historyError) {
+            console.warn('[pagos] No se pudo registrar el historial desde el webhook:', historyError.message);
+          }
+        }
 
         emitirEstadoPago(req, {
           servicio_id: servicioId,
@@ -509,16 +495,42 @@ async function resumenAdmin(req, res) {
 
     if (error) return res.status(500).json({ error: error.message });
 
-    const { data: usuarios } = await db.from('usuarios').select('id, nombre, correo');
+    const [{ data: usuarios }, { data: historial }, { data: cuidadoresStripe }] = await Promise.all([
+      db.from('usuarios').select('id, nombre, correo'),
+      db
+        .from('pagos_historial')
+        .select('servicio_id, ultimos_4, marca_tarjeta, estado, creado_en')
+        .order('creado_en', { ascending: false }),
+      db.from('cuidadores').select('id, stripe_account_id, stripe_onboarded'),
+    ]);
+
     const usuariosMap = new Map((usuarios || []).map((u) => [String(u.id), u]));
+    const historialMap = new Map();
+    for (const pago of historial || []) {
+      const key = String(pago.servicio_id);
+      if (!historialMap.has(key)) historialMap.set(key, pago);
+    }
+    const cuidadoresStripeMap = new Map(
+      (cuidadoresStripe || []).map((c) => [String(c.id), c])
+    );
 
     const items = (servicios || []).map((s) => {
       const { montoTotal, comisionPlataforma, montoCuidador } = calcularDesglose(s.total || 0);
       const familiar = usuariosMap.get(String(s.abuelos?.familiar_id));
       const cuidadorUsr = usuariosMap.get(String(s.cuidadores?.usuario_id));
+      const cuidadorId = s.cuidador_id || s.cuidadores?.id || null;
+      const cuidadorStripe = cuidadoresStripeMap.get(String(cuidadorId));
+      const pagoHistorial = historialMap.get(String(s.id));
+      const metodoPago = pagoHistorial && (pagoHistorial.marca_tarjeta || pagoHistorial.ultimos_4)
+        ? {
+            marca: pagoHistorial.marca_tarjeta || null,
+            ultimos_4: pagoHistorial.ultimos_4 || null,
+          }
+        : null;
+
       return {
         servicio_id: s.id,
-        cuidador_id: s.cuidador_id || s.cuidadores?.id || null,
+        cuidador_id: cuidadorId,
         abuelo_nombre: s.abuelos?.nombre || 'Paciente',
         familiar_nombre: familiar?.nombre || 'Familiar',
         cuidador_nombre: cuidadorUsr?.nombre || 'Cuidador',
@@ -530,6 +542,9 @@ async function resumenAdmin(req, res) {
         estado_servicio: s.estado || 'pendiente',
         estado_pago: s.estado_pago || 'pendiente',
         stripe_payment_intent_id: s.stripe_payment_intent_id || null,
+        metodo_pago: metodoPago,
+        stripe_onboarded: Boolean(cuidadorStripe?.stripe_onboarded),
+        pago_automatico: Boolean(cuidadorStripe?.stripe_account_id && cuidadorStripe.stripe_onboarded),
         pagado_en: s.pagado_en || null,
         liquidado_en: s.liquidado_en || null,
         creado_en: s.creado_en,
@@ -545,17 +560,22 @@ async function resumenAdmin(req, res) {
           cuidador_id: item.cuidador_id,
           cuidador_nombre: item.cuidador_nombre,
           cuidador_correo: item.cuidador_correo,
+          stripe_onboarded: item.stripe_onboarded,
+          pago_automatico: item.pago_automatico,
           acumulado_por_pagar: 0,
           total_liquidado: 0,
           servicios_por_liquidar: 0,
+          servicios_pagados: 0,
         });
       }
       const entry = cuidadoresMap.get(key);
       if (item.estado_pago === 'pagado') {
         entry.acumulado_por_pagar += item.monto_cuidador;
         entry.servicios_por_liquidar += 1;
+        entry.servicios_pagados += 1;
       } else if (item.estado_pago === 'liquidado') {
         entry.total_liquidado += item.monto_cuidador;
+        entry.servicios_pagados += 1;
       }
     }
 
@@ -569,19 +589,40 @@ async function resumenAdmin(req, res) {
 
     const totales = items.reduce(
       (acc, item) => {
+        acc.servicios_totales += 1;
         if (item.estado_pago === 'pagado' || item.estado_pago === 'liquidado') {
           acc.total_cobrado += item.total;
           acc.comision_total += item.monto_plataforma;
+          acc.total_pagado += item.total;
+        }
+        if (item.estado_pago === 'pendiente') {
+          acc.total_pendiente += item.total;
+          acc.servicios_pendientes += 1;
         }
         if (item.estado_pago === 'pagado') {
           acc.por_liquidar += item.monto_cuidador;
         }
+        if (item.estado_pago === 'liquidado') {
+          acc.total_liquidado += item.monto_cuidador;
+        }
         if (item.estado_pago === 'en_proceso') {
           acc.en_proceso += 1;
+          acc.total_en_proceso += item.total;
         }
         return acc;
       },
-      { total_cobrado: 0, comision_total: 0, por_liquidar: 0, en_proceso: 0 }
+      {
+        total_cobrado: 0,
+        comision_total: 0,
+        por_liquidar: 0,
+        en_proceso: 0,
+        total_pendiente: 0,
+        total_pagado: 0,
+        total_liquidado: 0,
+        total_en_proceso: 0,
+        servicios_totales: 0,
+        servicios_pendientes: 0,
+      }
     );
 
     res.json({
@@ -590,6 +631,7 @@ async function resumenAdmin(req, res) {
       proximo_pago_fecha: obtenerProximoMartes(),
       acumulado_cuidadores: acumuladoCuidadores,
       pagos: items,
+      automatizacion: pagosAutomaticos.obtenerEstado(),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -622,6 +664,10 @@ async function actualizarEstadoAdmin(req, res) {
 
     if (error) return res.status(400).json({ error: error.message });
 
+    if (estadoPago === 'pagado' && data) {
+      await pagosAutomaticos.registrarHistorial(data, null);
+    }
+
     emitirEstadoPago(req, {
       servicio_id: Number(req.params.servicio_id),
       estado_pago: estadoPago,
@@ -645,33 +691,31 @@ async function liquidarCuidadorAdmin(req, res) {
       return res.status(400).json({ error: 'cuidador_id inválido' });
     }
 
-    const ahora = new Date().toISOString();
-    const { data, error } = await db
-      .from('servicios')
-      .update({ estado_pago: 'liquidado', liquidado_en: ahora })
-      .eq('cuidador_id', cuidadorId)
-      .eq('estado_pago', 'pagado')
-      .select('id, monto_cuidador, total');
-
-    if (error) return res.status(400).json({ error: error.message });
-
-    const liquidados = data || [];
-    const montoLiquidado = liquidados.reduce((acc, s) => {
-      const { montoCuidador } = calcularDesglose(s.total || 0);
-      return acc + Number(s.monto_cuidador ?? montoCuidador);
-    }, 0);
-
-    for (const s of liquidados) {
-      emitirEstadoPago(req, {
-        servicio_id: Number(s.id),
-        estado_pago: 'liquidado',
-      });
-    }
+    const resultado = await pagosAutomaticos.liquidarCuidadorAhora(cuidadorId, req.app.get('io'));
 
     res.json({
-      mensaje: `Se liquidaron ${liquidados.length} servicio(s) del cuidador`,
-      servicios_liquidados: liquidados.length,
-      monto_liquidado: Math.round(montoLiquidado * 100) / 100,
+      mensaje: `Se liquidaron ${resultado.liquidados} servicio(s) del cuidador`,
+      servicios_liquidados: resultado.liquidados,
+      monto_liquidado: resultado.monto_liquidado || 0,
+      resultado,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+// POST /api/pagos/admin/sincronizar
+async function sincronizarAdmin(req, res) {
+  try {
+    if (!esAdmin(req.usuario)) {
+      return res.status(403).json({ error: 'Solo administradores pueden ejecutar la sincronización de pagos' });
+    }
+
+    const resultado = await pagosAutomaticos.ejecutarCiclo(req.app.get('io'));
+    res.json({
+      mensaje: 'Automatización de pagos ejecutada',
+      resultado,
+      automatizacion: pagosAutomaticos.obtenerEstado(),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -691,4 +735,5 @@ module.exports = {
   resumenAdmin,
   actualizarEstadoAdmin,
   liquidarCuidadorAdmin,
+  sincronizarAdmin,
 };

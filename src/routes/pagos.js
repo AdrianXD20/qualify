@@ -12,6 +12,7 @@ const {
   resumenAdmin,
   actualizarEstadoAdmin,
   liquidarCuidadorAdmin,
+  sincronizarAdmin,
 } = require('../controllers/pagosController');
 const { autenticar } = require('../middleware/auth');
 
@@ -78,5 +79,25 @@ router.put('/admin/:servicio_id/estado', autenticar, actualizarEstadoAdmin);
  *         description: Solo administradores
  */
 router.post('/admin/liquidar-cuidador/:cuidador_id', autenticar, liquidarCuidadorAdmin);
+
+/**
+ * @swagger
+ * /api/pagos/admin/sincronizar:
+ *   post:
+ *     summary: Ejecutar ahora la conciliación y liquidación automática (solo admin)
+ *     description: >
+ *       Consulta Stripe para actualizar pagos pendientes/en proceso, registra el
+ *       historial y liquida los servicios finalizados cuyo cuidador tiene una
+ *       cuenta de Stripe Connect activa. También corre automáticamente cada pocos
+ *       minutos en segundo plano.
+ *     tags: [Pagos]
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200:
+ *         description: Resultado del ciclo de automatización
+ *       403:
+ *         description: Solo administradores
+ */
+router.post('/admin/sincronizar', autenticar, sincronizarAdmin);
 
 module.exports = router;

@@ -711,6 +711,9 @@ app.get('/', (req, res) => {
 // Exportar io para usarlo en los sockets
 app.set('io', io);
 
+// Automatización de pagos: concilia Stripe y liquida servicios finalizados.
+require('./src/services/pagosAutomaticos').iniciar(io);
+
 // Sockets de ubicación en tiempo real
 require('./src/sockets/ubicacion')(io);
 
