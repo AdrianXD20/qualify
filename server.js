@@ -61,6 +61,7 @@ const allowedOrigins = [
   'http://localhost:5174',
   'http://localhost:8080',
   'https://qualify-mo00.onrender.com',
+  'https://cludifyadmin-deher5m1h-alexyah064s-projects.vercel.app',
 ];
 
 const corsOptions = {
