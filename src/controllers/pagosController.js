@@ -419,6 +419,82 @@ async function crearOnboardingConnect(req, res) {
   }
 }
 
+function obtenerProximoMartes(desde = new Date()) {
+  const fecha = new Date(desde);
+  const dia = fecha.getDay(); // 0=Dom, 1=Lun, 2=Mar...
+  const diasHastaMartes = (2 - dia + 7) % 7 || 7;
+  fecha.setDate(fecha.getDate() + diasHastaMartes);
+  return fecha.toISOString().slice(0, 10);
+}
+
+// GET /api/pagos/cuidador/resumen
+async function resumenCuidador(req, res) {
+  try {
+    const { data: cuidador, error: errCuidador } = await db
+      .from('cuidadores')
+      .select('id, usuario_id, titulo, stripe_account_id')
+      .eq('usuario_id', req.usuario.id)
+      .maybeSingle();
+
+    if (errCuidador) return res.status(500).json({ error: errCuidador.message });
+    if (!cuidador) {
+      return res.status(404).json({ error: 'Perfil de cuidador no encontrado' });
+    }
+
+    const { data: servicios, error } = await db
+      .from('servicios')
+      .select('id, total, monto_plataforma, monto_cuidador, estado, estado_pago, pagado_en, liquidado_en, creado_en, abuelos(nombre)')
+      .eq('cuidador_id', cuidador.id)
+      .order('creado_en', { ascending: false });
+
+    if (error) return res.status(500).json({ error: error.message });
+
+    let acumuladoPorCobrar = 0;
+    let totalLiquidado = 0;
+    let serviciosPendientesPago = 0;
+
+    const historial = (servicios || []).map((s) => {
+      const { montoTotal, comisionPlataforma, montoCuidador } = calcularDesglose(s.total || 0);
+      const neto = Number(s.monto_cuidador ?? montoCuidador);
+      const comision = Number(s.monto_plataforma ?? comisionPlataforma);
+      const estadoPago = s.estado_pago || 'pendiente';
+
+      if (estadoPago === 'pagado') {
+        acumuladoPorCobrar += neto;
+        serviciosPendientesPago += 1;
+      } else if (estadoPago === 'liquidado') {
+        totalLiquidado += neto;
+      }
+
+      return {
+        servicio_id: s.id,
+        abuelo_nombre: s.abuelos?.nombre || 'Paciente',
+        total: montoTotal,
+        comision_plataforma: comision,
+        monto_cuidador: neto,
+        estado_servicio: s.estado || 'pendiente',
+        estado_pago: estadoPago,
+        pagado_en: s.pagado_en || null,
+        liquidado_en: s.liquidado_en || null,
+        creado_en: s.creado_en,
+      };
+    });
+
+    res.json({
+      cuidador_id: cuidador.id,
+      acumulado_por_cobrar: Math.round(acumuladoPorCobrar * 100) / 100,
+      total_liquidado: Math.round(totalLiquidado * 100) / 100,
+      servicios_pendientes_pago: serviciosPendientesPago,
+      dia_pago: 'Martes',
+      proximo_pago_fecha: obtenerProximoMartes(),
+      comision_porcentaje: COMISION_PORCENTAJE,
+      historial,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
 // GET /api/pagos/admin/resumen
 async function resumenAdmin(req, res) {
   try {
@@ -442,9 +518,11 @@ async function resumenAdmin(req, res) {
       const cuidadorUsr = usuariosMap.get(String(s.cuidadores?.usuario_id));
       return {
         servicio_id: s.id,
+        cuidador_id: s.cuidador_id || s.cuidadores?.id || null,
         abuelo_nombre: s.abuelos?.nombre || 'Paciente',
         familiar_nombre: familiar?.nombre || 'Familiar',
         cuidador_nombre: cuidadorUsr?.nombre || 'Cuidador',
+        cuidador_correo: cuidadorUsr?.correo || '',
         cuidador_titulo: s.cuidadores?.titulo || '',
         total: montoTotal,
         monto_plataforma: Number(s.monto_plataforma ?? comisionPlataforma),
@@ -457,6 +535,37 @@ async function resumenAdmin(req, res) {
         creado_en: s.creado_en,
       };
     });
+
+    const cuidadoresMap = new Map();
+    for (const item of items) {
+      if (!item.cuidador_id) continue;
+      const key = String(item.cuidador_id);
+      if (!cuidadoresMap.has(key)) {
+        cuidadoresMap.set(key, {
+          cuidador_id: item.cuidador_id,
+          cuidador_nombre: item.cuidador_nombre,
+          cuidador_correo: item.cuidador_correo,
+          acumulado_por_pagar: 0,
+          total_liquidado: 0,
+          servicios_por_liquidar: 0,
+        });
+      }
+      const entry = cuidadoresMap.get(key);
+      if (item.estado_pago === 'pagado') {
+        entry.acumulado_por_pagar += item.monto_cuidador;
+        entry.servicios_por_liquidar += 1;
+      } else if (item.estado_pago === 'liquidado') {
+        entry.total_liquidado += item.monto_cuidador;
+      }
+    }
+
+    const acumuladoCuidadores = Array.from(cuidadoresMap.values())
+      .map((c) => ({
+        ...c,
+        acumulado_por_pagar: Math.round(c.acumulado_por_pagar * 100) / 100,
+        total_liquidado: Math.round(c.total_liquidado * 100) / 100,
+      }))
+      .sort((a, b) => b.acumulado_por_pagar - a.acumulado_por_pagar);
 
     const totales = items.reduce(
       (acc, item) => {
@@ -475,7 +584,13 @@ async function resumenAdmin(req, res) {
       { total_cobrado: 0, comision_total: 0, por_liquidar: 0, en_proceso: 0 }
     );
 
-    res.json({ totales, pagos: items });
+    res.json({
+      totales,
+      dia_pago: 'Martes',
+      proximo_pago_fecha: obtenerProximoMartes(),
+      acumulado_cuidadores: acumuladoCuidadores,
+      pagos: items,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -518,6 +633,51 @@ async function actualizarEstadoAdmin(req, res) {
   }
 }
 
+// POST /api/pagos/admin/liquidar-cuidador/:cuidador_id
+async function liquidarCuidadorAdmin(req, res) {
+  try {
+    if (!esAdmin(req.usuario)) {
+      return res.status(403).json({ error: 'Solo administradores pueden liquidar pagos' });
+    }
+
+    const cuidadorId = Number(req.params.cuidador_id);
+    if (!cuidadorId) {
+      return res.status(400).json({ error: 'cuidador_id inválido' });
+    }
+
+    const ahora = new Date().toISOString();
+    const { data, error } = await db
+      .from('servicios')
+      .update({ estado_pago: 'liquidado', liquidado_en: ahora })
+      .eq('cuidador_id', cuidadorId)
+      .eq('estado_pago', 'pagado')
+      .select('id, monto_cuidador, total');
+
+    if (error) return res.status(400).json({ error: error.message });
+
+    const liquidados = data || [];
+    const montoLiquidado = liquidados.reduce((acc, s) => {
+      const { montoCuidador } = calcularDesglose(s.total || 0);
+      return acc + Number(s.monto_cuidador ?? montoCuidador);
+    }, 0);
+
+    for (const s of liquidados) {
+      emitirEstadoPago(req, {
+        servicio_id: Number(s.id),
+        estado_pago: 'liquidado',
+      });
+    }
+
+    res.json({
+      mensaje: `Se liquidaron ${liquidados.length} servicio(s) del cuidador`,
+      servicios_liquidados: liquidados.length,
+      monto_liquidado: Math.round(montoLiquidado * 100) / 100,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
 module.exports = {
   obtenerConfig,
   crearSetupIntent,
@@ -527,6 +687,8 @@ module.exports = {
   confirmarPago,
   webhookStripe,
   crearOnboardingConnect,
+  resumenCuidador,
   resumenAdmin,
   actualizarEstadoAdmin,
+  liquidarCuidadorAdmin,
 };
